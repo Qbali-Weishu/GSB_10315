@@ -2,11 +2,59 @@
 请求日志记录器
 记录所有HTTP请求的详细信息
 """
+import base64
 import json
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Union
+
+
+def encode_body_safely(body: Union[str, bytes]) -> Dict[str, Any]:
+    """
+    安全地编码请求体，处理二进制数据
+    
+    Args:
+        body: 可以是字符串或字节
+    
+    Returns:
+        Dict: 包含编码后的数据和类型信息
+    """
+    if isinstance(body, bytes):
+        try:
+            decoded = body.decode('utf-8')
+            return {
+                'type': 'text',
+                'encoding': 'utf-8',
+                'content': decoded
+            }
+        except UnicodeDecodeError:
+            try:
+                decoded = body.decode('latin-1')
+                return {
+                    'type': 'text',
+                    'encoding': 'latin-1',
+                    'content': decoded
+                }
+            except:
+                return {
+                    'type': 'binary',
+                    'encoding': 'base64',
+                    'content': base64.b64encode(body).decode('ascii'),
+                    'hex': body.hex()
+                }
+    elif isinstance(body, str):
+        return {
+            'type': 'text',
+            'encoding': 'utf-8',
+            'content': body
+        }
+    else:
+        return {
+            'type': 'unknown',
+            'encoding': 'none',
+            'content': str(body)
+        }
 
 
 class RequestLogger:
@@ -54,6 +102,7 @@ class RequestLogger:
     def _format_request_data(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
         """
         格式化请求数据
+        注意：蜜罐需要完整记录攻击内容，不进行任何截断
         
         Args:
             request_data: 原始请求数据
@@ -65,32 +114,25 @@ class RequestLogger:
         if 'timestamp' not in request_data:
             request_data['timestamp'] = datetime.now().isoformat()
         
-        # 处理body数据 - 不截断，完整记录攻击内容
-        # 对于非文本数据或包含不可打印字符的数据，用十六进制表示
-        body = request_data.get('body', '')
-        if isinstance(body, bytes):
-            # 原始字节数据 - 转为十六进制字符串存储
-            hex_str = body.hex()
-            request_data['body'] = hex_str
-            request_data['body_encoding'] = 'hex'
-        elif isinstance(body, str):
-            # 检查是否包含不可打印字符或非ASCII字符
-            if not self._is_printable_ascii(body):
-                # 包含非标准字符，转为十六进制
+        # 处理 body - 安全编码，不截断
+        body = request_data.get('body')
+        if body is not None and body != '':
+            request_data['body_encoded'] = encode_body_safely(body)
+            # 保留原始 body 的字符串表示用于攻击检测
+            if isinstance(body, bytes):
                 try:
-                    body_bytes = body.encode('utf-8')
-                    hex_str = body_bytes.hex()
-                    request_data['body'] = hex_str
-                    request_data['body_encoding'] = 'hex'
-                except Exception:
-                    # 无法编码，保留原始字符串
-                    request_data['body_encoding'] = 'utf-8'
+                    request_data['body'] = body.decode('utf-8', errors='backslashreplace')
+                except:
+                    request_data['body'] = f'<binary data, {len(body)} bytes>'
             else:
-                request_data['body_encoding'] = 'utf-8'
+                request_data['body'] = body
         else:
-            # 其他类型，转换为字符串
-            request_data['body'] = str(body)
-            request_data['body_encoding'] = 'str'
+            request_data['body'] = ''
+            request_data['body_encoded'] = {
+                'type': 'empty',
+                'encoding': 'none',
+                'content': ''
+            }
         
         # 检查是否有潜在的攻击特征
         attack_flags = self._detect_attack_signatures(request_data)
@@ -98,23 +140,6 @@ class RequestLogger:
             request_data['attack_flags'] = attack_flags
         
         return request_data
-    
-    def _is_printable_ascii(self, s: str) -> bool:
-        """
-        检查字符串是否只包含可打印ASCII字符
-        
-        Args:
-            s: 待检查的字符串
-        
-        Returns:
-            bool: 是否只包含可打印ASCII字符
-        """
-        try:
-            # 如果能直接判断为纯文本，则不需要转换
-            s.encode('ascii')
-            return True
-        except UnicodeEncodeError:
-            return False
     
     def _detect_attack_signatures(self, request_data: Dict[str, Any]) -> list:
         """
