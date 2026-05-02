@@ -4,6 +4,7 @@ HTTP服务器核心模块
 """
 import json
 import socket
+import sys
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -11,6 +12,34 @@ from pathlib import Path
 from honeypot.cli import ensure_log_path
 from honeypot.logger.request_logger import RequestLogger
 from honeypot.spoofs import get_spoof_handler
+
+
+class SilentHTTPServer(HTTPServer):
+    """
+    自定义HTTP服务器，静默处理连接异常
+    """
+    
+    def handle_error(self, request, client_address):
+        """
+        覆盖错误处理方法，不打印堆栈信息
+        """
+        import traceback
+        exc_type, exc_value = sys.exc_info()[:2]
+        
+        # 对于连接重置等常见网络异常，只打印简短信息
+        silent_exceptions = (
+            ConnectionResetError,
+            BrokenPipeError,
+            ConnectionAbortedError,
+            socket.timeout,
+        )
+        
+        if isinstance(exc_value, silent_exceptions):
+            client_ip = client_address[0] if client_address else 'unknown'
+            print(f"[-] 客户端连接异常: {client_ip} ({exc_type.__name__})")
+        else:
+            # 其他异常打印详细信息
+            print(f"[!] 处理请求时发生错误: {exc_type.__name__}: {exc_value}")
 
 
 class HoneypotRequestHandler(BaseHTTPRequestHandler):
@@ -32,13 +61,34 @@ class HoneypotRequestHandler(BaseHTTPRequestHandler):
         self.client_ip = "unknown"
         self.client_port = 0
         
-        super().__init__(*args, **kwargs)
+        try:
+            super().__init__(*args, **kwargs)
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            # 静默处理连接异常
+            client_ip = self.client_address[0] if self.client_address else 'unknown'
+            print(f"[-] 客户端连接重置: {client_ip}")
+        except Exception as e:
+            print(f"[!] 请求处理器初始化错误: {type(e).__name__}: {e}")
     
     def log_message(self, format, *args):
         """
         覆盖默认的日志方法，使用自定义日志记录
         """
         pass  # 禁用默认日志，使用自定义logger
+    
+    def handle(self):
+        """
+        覆盖handle方法，捕获连接异常
+        """
+        try:
+            super().handle()
+        except (ConnectionResetError, BrokenPipeError, ConnectionAbortedError):
+            client_ip = self.client_address[0] if self.client_address else 'unknown'
+            print(f"[-] 连接被客户端重置: {client_ip}")
+        except socket.timeout:
+            print(f"[-] 连接超时")
+        except Exception as e:
+            print(f"[!] 处理请求时出错: {type(e).__name__}: {e}")
     
     def _get_client_info(self):
         """
@@ -238,11 +288,11 @@ def start_server(port, mask_type, log_path):
     # 创建请求处理器
     handler_class = create_request_handler(mask_type, logger)
     
-    # 创建HTTP服务器
+    # 创建HTTP服务器（使用静默异常处理的版本）
     server_address = ('', port)
     
     try:
-        httpd = HTTPServer(server_address, handler_class)
+        httpd = SilentHTTPServer(server_address, handler_class)
     except socket.error as e:
         raise RuntimeError(f"无法绑定到端口 {port}: {e}")
     

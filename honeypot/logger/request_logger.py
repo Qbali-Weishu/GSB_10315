@@ -5,9 +5,72 @@
 import base64
 import json
 import threading
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Any, Union
+
+
+def is_binary_data(data: bytes) -> bool:
+    """
+    智能检测数据是否为二进制数据
+    
+    Args:
+        data: 字节数据
+    
+    Returns:
+        bool: True 如果是二进制数据，False 如果可能是文本
+    """
+    if not data or len(data) == 0:
+        return False
+    
+    # 检查1: 是否包含空字节 (0x00) - 文本数据几乎从不包含
+    if b'\x00' in data:
+        return True
+    
+    # 检查2: 常见二进制文件签名
+    binary_signatures = [
+        b'\x89PNG\r\n\x1a\n',  # PNG
+        b'\xff\xd8\xff',        # JPEG
+        b'GIF87a',              # GIF
+        b'GIF89a',              # GIF
+        b'%PDF-',               # PDF
+        b'PK\x03\x04',          # ZIP/JAR
+        b'\x1f\x8b',            # GZIP
+        b'BZh',                 # BZIP2
+        b'\x7fELF',             # ELF executable
+        b'MZ',                  # Windows PE
+        b'\xca\xfe\xba\xbe',    # Java class
+        b'\xd0\xcf\x11\xe0',    # OLE (Word/Excel)
+        b'\x50\x4b\x03\x04',    # Office Open XML
+    ]
+    
+    for sig in binary_signatures:
+        if data.startswith(sig):
+            return True
+    
+    # 检查3: 统计不可打印的控制字符
+    # 允许的控制字符: \t(0x09), \n(0x0A), \r(0x0D)
+    control_char_count = 0
+    high_byte_count = 0
+    total_bytes = len(data)
+    
+    for byte in data[:1000]:  # 只检查前1000字节
+        if byte < 0x09 or (byte > 0x0D and byte < 0x20) or byte == 0x7F:
+            control_char_count += 1
+        if byte > 0x7F:
+            high_byte_count += 1
+    
+    # 如果控制字符超过一定比例，可能是二进制
+    if total_bytes > 0:
+        control_ratio = control_char_count / min(total_bytes, 1000)
+        high_byte_ratio = high_byte_count / min(total_bytes, 1000)
+        
+        # 控制字符比例 > 10% 或高字节比例 > 30%，认为是二进制
+        if control_ratio > 0.1 or high_byte_ratio > 0.3:
+            return True
+    
+    return False
 
 
 def encode_body_safely(body: Union[str, bytes]) -> Dict[str, Any]:
@@ -21,6 +84,24 @@ def encode_body_safely(body: Union[str, bytes]) -> Dict[str, Any]:
         Dict: 包含编码后的数据和类型信息
     """
     if isinstance(body, bytes):
+        if len(body) == 0:
+            return {
+                'type': 'empty',
+                'encoding': 'none',
+                'content': ''
+            }
+        
+        # 首先检查是否是二进制数据
+        if is_binary_data(body):
+            return {
+                'type': 'binary',
+                'encoding': 'base64',
+                'content': base64.b64encode(body).decode('ascii'),
+                'hex': body.hex(),
+                'size': len(body)
+            }
+        
+        # 尝试 UTF-8 解码
         try:
             decoded = body.decode('utf-8')
             return {
@@ -29,20 +110,28 @@ def encode_body_safely(body: Union[str, bytes]) -> Dict[str, Any]:
                 'content': decoded
             }
         except UnicodeDecodeError:
-            try:
-                decoded = body.decode('latin-1')
-                return {
-                    'type': 'text',
-                    'encoding': 'latin-1',
-                    'content': decoded
-                }
-            except:
-                return {
-                    'type': 'binary',
-                    'encoding': 'base64',
-                    'content': base64.b64encode(body).decode('ascii'),
-                    'hex': body.hex()
-                }
+            pass
+        
+        # 尝试 Latin-1 解码（作为最后的文本编码尝试）
+        try:
+            decoded = body.decode('latin-1')
+            return {
+                'type': 'text',
+                'encoding': 'latin-1',
+                'content': decoded
+            }
+        except:
+            pass
+        
+        # 所有解码都失败，作为二进制处理
+        return {
+            'type': 'binary',
+            'encoding': 'base64',
+            'content': base64.b64encode(body).decode('ascii'),
+            'hex': body.hex(),
+            'size': len(body)
+        }
+            
     elif isinstance(body, str):
         return {
             'type': 'text',
@@ -153,26 +242,21 @@ class RequestLogger:
         """
         attack_flags = []
         
-        # 获取URL和body
-        url = request_data.get('url', '').lower()
+        # 获取URL和body，并对URL进行解码（处理编码后的攻击payload）
+        raw_url = request_data.get('url', '')
+        # 使用 unquote_plus 解码 URL，处理 + 为空格
+        decoded_url = urllib.parse.unquote_plus(raw_url).lower()
         body = request_data.get('body', '').lower()
         
         # SQL注入特征
         sql_injection_patterns = [
             "' or '1'='1",
-            "' OR '1'='1",
             "' or 1=1--",
-            "' OR 1=1--",
             "union select",
-            "UNION SELECT",
             "insert into",
-            "INSERT INTO",
             "delete from",
-            "DELETE FROM",
             "drop table",
-            "DROP TABLE",
             "exec(",
-            "EXEC(",
             "xp_cmdshell",
             "sp_executesql",
             "--",
@@ -182,7 +266,7 @@ class RequestLogger:
         ]
         
         for pattern in sql_injection_patterns:
-            if pattern.lower() in url or pattern.lower() in body:
+            if pattern.lower() in decoded_url or pattern.lower() in body:
                 attack_flags.append(f"SQL_INJECTION: {pattern[:30]}...")
                 break
         
@@ -199,7 +283,7 @@ class RequestLogger:
         ]
         
         for pattern in xss_patterns:
-            if pattern.lower() in url or pattern.lower() in body:
+            if pattern.lower() in decoded_url or pattern.lower() in body:
                 attack_flags.append(f"XSS: {pattern[:30]}...")
                 break
         
@@ -212,8 +296,9 @@ class RequestLogger:
             "..%2f",
         ]
         
+        # 同时检查原始URL（可能包含编码的路径遍历）和解码后的URL
         for pattern in path_traversal_patterns:
-            if pattern.lower() in url:
+            if pattern.lower() in decoded_url or pattern.lower() in raw_url.lower():
                 attack_flags.append(f"PATH_TRAVERSAL: {pattern[:30]}...")
                 break
         
@@ -228,7 +313,7 @@ class RequestLogger:
         ]
         
         # 检查URL参数中是否有命令注入特征
-        url_params = url.split('?')[-1] if '?' in url else ''
+        url_params = decoded_url.split('?')[-1] if '?' in decoded_url else ''
         for pattern in command_injection_patterns:
             if pattern in url_params or pattern in body:
                 # 进一步验证，避免误报

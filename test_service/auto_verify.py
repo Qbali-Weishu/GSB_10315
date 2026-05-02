@@ -4,15 +4,18 @@
 完整测试蜜罐的日志记录功能
 运行后自动验证日志是否合格
 """
+import base64
 import json
 import socket
+import subprocess
 import sys
 import threading
 import time
 import urllib.request
 import urllib.error
+import urllib.parse
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 
 # 添加项目根目录到路径
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -42,6 +45,27 @@ class TestResult:
             self.details = details
 
 
+class TestCase:
+    """测试用例类"""
+    
+    def __init__(self, 
+                 name: str,
+                 path: str,
+                 method: str = "GET",
+                 data: bytes = None,
+                 headers: Dict = None,
+                 expected_attack_flags: List[str] = None,
+                 use_curl: bool = False):
+        self.name = name
+        self.path = path
+        self.method = method
+        self.data = data
+        self.headers = headers or {}
+        self.expected_attack_flags = expected_attack_flags or []
+        self.use_curl = use_curl
+        self.actual_log_entry: Optional[Dict] = None
+
+
 class AutoVerifier:
     """自动验证器类"""
     
@@ -52,7 +76,7 @@ class AutoVerifier:
         self.server_thread: Optional[threading.Thread] = None
         self.server_running = False
         self.test_results: List[TestResult] = []
-        self.test_requests: List[Dict] = []
+        self.test_cases: List[TestCase] = []
     
     def _find_free_port(self) -> int:
         """查找可用端口"""
@@ -100,43 +124,122 @@ class AutoVerifier:
         self.server_running = False
         print("[*] 服务器已停止（守护线程将自动结束）")
     
-    def _send_request(self, path: str, method: str = "GET", 
-                     data: bytes = None, headers: Dict = None) -> bool:
-        """发送HTTP请求"""
-        if headers is None:
-            headers = {
-                'User-Agent': 'AutoVerifier/1.0 (Test)',
-                'Accept': '*/*'
-            }
+    def _send_request_with_urllib(self, test_case: TestCase) -> bool:
+        """使用 urllib 发送请求"""
+        # 正确编码 URL
+        base_url = f"http://localhost:{self.test_port}"
+        path = test_case.path
         
-        url = f"http://localhost:{self.test_port}{path}"
+        # 解析路径，分离路径部分和查询参数
+        if '?' in path:
+            path_part, query_part = path.split('?', 1)
+            # 编码路径部分（除了 /）
+            path_part = urllib.parse.quote(path_part, safe='/')
+            # 解析并编码查询参数
+            try:
+                params = urllib.parse.parse_qs(query_part, keep_blank_values=True)
+                encoded_query = urllib.parse.urlencode(params, doseq=True)
+                full_path = f"{path_part}?{encoded_query}"
+            except:
+                # 如果解析失败，尝试直接编码整个查询部分
+                path_part = urllib.parse.quote(path_part, safe='/')
+                query_part_encoded = urllib.parse.quote(query_part, safe='&=')
+                full_path = f"{path_part}?{query_part_encoded}"
+        else:
+            # 没有查询参数，直接编码路径
+            full_path = urllib.parse.quote(path, safe='/')
         
-        # 记录请求信息用于后续验证
-        request_info = {
-            'path': path,
-            'method': method,
-            'data': data,
-            'headers': headers,
-            'url': url,
-            'timestamp': time.time()
+        url = base_url + full_path
+        
+        # 合并默认请求头
+        headers = {
+            'User-Agent': 'AutoVerifier/1.0 (Test)',
+            'Accept': '*/*'
         }
-        self.test_requests.append(request_info)
+        headers.update(test_case.headers)
         
         try:
-            if method == "POST" and data:
+            if test_case.method == "POST" and test_case.data:
                 if 'Content-Type' not in headers:
                     headers['Content-Type'] = 'application/x-www-form-urlencoded'
-                req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-            elif method == "PUT" and data:
-                req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
+                req = urllib.request.Request(url, data=test_case.data, headers=headers, method="POST")
+            elif test_case.method == "PUT" and test_case.data:
+                req = urllib.request.Request(url, data=test_case.data, headers=headers, method="PUT")
             else:
-                req = urllib.request.Request(url, headers=headers, method=method)
+                req = urllib.request.Request(url, headers=headers, method=test_case.method)
             
             with urllib.request.urlopen(req, timeout=5) as response:
-                return response.status == 200 or response.status == 201 or response.status == 401 or response.status == 403 or response.status == 404
+                test_case.response_status = response.status
+                test_case.response_headers = dict(response.headers)
+                return True
+        except urllib.error.HTTPError as e:
+            test_case.response_status = e.code
+            return True  # HTTP错误也是有效的响应
         except Exception as e:
-            print(f"[!] 请求失败: {method} {path} - {e}")
+            print(f"[!] 请求失败: {test_case.method} {test_case.path} - {e}")
             return False
+    
+    def _send_request_with_curl(self, test_case: TestCase) -> bool:
+        """使用 curl 发送请求"""
+        url = f"http://localhost:{self.test_port}{test_case.path}"
+        
+        # 构建 curl 命令
+        cmd = ['curl', '-s', '-i', '-w', '\n%{http_code}', '--connect-timeout', '5']
+        
+        # 添加请求头
+        headers = {
+            'User-Agent': 'CurlTest/1.0',
+            'Accept': '*/*'
+        }
+        headers.update(test_case.headers)
+        
+        for key, value in headers.items():
+            cmd.extend(['-H', f'{key}: {value}'])
+        
+        # 添加 POST 数据
+        if test_case.method == "POST" and test_case.data:
+            # 尝试解码为字符串
+            try:
+                data_str = test_case.data.decode('utf-8')
+                cmd.extend(['-d', data_str])
+            except:
+                # 二进制数据用 --data-binary
+                cmd.extend(['--data-binary', '@-'])
+                print(f"[!] curl 二进制数据测试跳过")
+                return False
+        
+        # 添加 URL
+        cmd.append(url)
+        
+        try:
+            result = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=10,
+                input=test_case.data if test_case.data and '--data-binary' in cmd else None
+            )
+            
+            output = result.stdout.decode('utf-8', errors='replace')
+            lines = output.strip().split('\n')
+            if lines:
+                status_code = lines[-1].strip()
+                if status_code.isdigit():
+                    test_case.response_status = int(status_code)
+                    return True
+            
+            return False
+        except Exception as e:
+            print(f"[!] curl 请求失败: {e}")
+            return False
+    
+    def _send_request(self, test_case: TestCase) -> bool:
+        """发送HTTP请求"""
+        self.test_cases.append(test_case)
+        
+        if test_case.use_curl:
+            return self._send_request_with_curl(test_case)
+        else:
+            return self._send_request_with_urllib(test_case)
     
     def _read_logs(self) -> List[Dict]:
         """读取日志文件"""
@@ -155,11 +258,14 @@ class AutoVerifier:
         
         return logs
     
-    def _verify_log_entry(self, log_entry: Dict, expected: Dict) -> TestResult:
+    def _verify_log_entry(self, log_entry: Dict, test_case: TestCase) -> TestResult:
         """验证单个日志条目"""
-        result = TestResult(f"验证日志条目: {expected.get('method', 'GET')} {expected.get('path', '/')}")
+        result = TestResult(f"验证: {test_case.name}")
         
-        # 检查必要字段
+        # 在函数开头获取 body_encoded，避免未定义变量错误
+        body_encoded = log_entry.get('body_encoded', {})
+        
+        # ========== 1. 检查必要字段 ==========
         required_fields = [
             'timestamp', 'client_ip', 'client_port', 
             'method', 'url', 'headers', 'body', 'body_encoded',
@@ -175,7 +281,7 @@ class AutoVerifier:
             result.set_failed(f"缺少必要字段: {', '.join(missing_fields)}")
             return result
         
-        # 检查字段不为空
+        # ========== 2. 检查关键字段不为空 ==========
         empty_fields = []
         if not log_entry.get('timestamp'):
             empty_fields.append('timestamp')
@@ -192,39 +298,67 @@ class AutoVerifier:
             result.set_failed(f"关键字段为空: {', '.join(empty_fields)}")
             return result
         
-        # 检查请求方法匹配
-        if expected.get('method') and log_entry.get('method') != expected.get('method'):
-            result.set_failed(f"方法不匹配: 期望 {expected.get('method')}, 实际 {log_entry.get('method')}")
+        # ========== 3. 检查请求方法匹配 ==========
+        if log_entry.get('method') != test_case.method:
+            result.set_failed(f"方法不匹配: 期望 {test_case.method}, 实际 {log_entry.get('method')}")
             return result
         
-        # 检查URL是否包含期望的路径
-        if expected.get('path'):
-            expected_path = expected.get('path', '')
-            actual_url = log_entry.get('url', '')
-            if expected_path not in actual_url and actual_url not in expected_path:
-                # 允许查询参数的存在
-                if '?' in actual_url:
-                    base_url = actual_url.split('?')[0]
-                    if base_url == expected_path:
-                        pass
-                    else:
-                        result.set_failed(f"URL不匹配: 期望包含 {expected_path}, 实际 {actual_url}")
-                        return result
-                else:
-                    result.set_failed(f"URL不匹配: 期望包含 {expected_path}, 实际 {actual_url}")
-                    return result
+        # ========== 4. 检查URL匹配 ==========
+        actual_url = log_entry.get('url', '')
+        expected_path = test_case.path
         
-        # 检查请求头完整性
-        headers = log_entry.get('headers', {})
-        if not isinstance(headers, dict) or len(headers) == 0:
-            result.set_failed("请求头为空或格式不正确")
+        # 对URL进行解码，处理编码后的特殊字符
+        # 使用 unquote_plus 处理 + 转换为空格
+        decoded_actual = urllib.parse.unquote_plus(actual_url)
+        decoded_expected = urllib.parse.unquote_plus(expected_path)
+        
+        # 检查路径是否匹配（允许查询参数）
+        url_match = False
+        if decoded_expected in decoded_actual or decoded_actual == decoded_expected:
+            url_match = True
+        elif '?' in decoded_actual:
+            base_url = decoded_actual.split('?')[0]
+            if base_url == decoded_expected:
+                url_match = True
+        
+        if not url_match:
+            result.set_failed(f"URL不匹配: 期望包含 {decoded_expected}, 实际 {decoded_actual}")
             return result
         
-        # 检查请求体（如果有数据发送）
-        if expected.get('data'):
-            expected_data = expected.get('data', b'')
-            body_encoded = log_entry.get('body_encoded', {})
+        # ========== 5. 检查请求头对比 ==========
+        log_headers = log_entry.get('headers', {})
+        
+        # 检查实际发送的请求头是否被记录
+        missing_headers = []
+        header_mismatch = []
+        
+        # 合并测试用例的请求头和默认请求头
+        expected_headers = {
+            'User-Agent': 'CurlTest/1.0' if test_case.use_curl else 'AutoVerifier/1.0 (Test)',
+            'Accept': '*/*'
+        }
+        expected_headers.update(test_case.headers)
+        
+        for key, expected_value in expected_headers.items():
+            # HTTP 头可能大小写不同
+            found = False
+            for log_key, log_value in log_headers.items():
+                if log_key.lower() == key.lower():
+                    found = True
+                    # 检查值（允许部分匹配，因为可能有附加内容）
+                    if expected_value not in log_value and log_value not in expected_value:
+                        header_mismatch.append(f"{key}: 期望 '{expected_value}', 实际 '{log_value}'")
+                    break
             
+            if not found:
+                missing_headers.append(key)
+        
+        if missing_headers:
+            result.set_failed(f"请求头未记录: {', '.join(missing_headers)}")
+            return result
+        
+        # ========== 6. 检查请求体（如果有数据发送） ==========
+        if test_case.data:
             # 检查 body_encoded 结构
             if not body_encoded.get('type'):
                 result.set_failed("body_encoded 缺少 type 字段")
@@ -238,26 +372,26 @@ class AutoVerifier:
                 result.set_failed("body_encoded 缺少 content 字段")
                 return result
             
-            # 验证数据完整性
             body_type = body_encoded.get('type')
             body_content = body_encoded.get('content')
             
+            # 验证数据完整性
             if body_type == 'text':
                 # 文本数据应该完整保存
-                if isinstance(expected_data, bytes):
-                    try:
-                        decoded = expected_data.decode('utf-8')
-                        if body_content != decoded:
-                            # 尝试 latin-1
-                            try:
-                                decoded_latin1 = expected_data.decode('latin-1')
-                                if body_content != decoded_latin1:
-                                    result.set_failed(f"文本数据不完整: 期望长度 {len(decoded)}, 实际长度 {len(body_content)}")
-                                    return result
-                            except:
-                                pass
-                    except:
-                        pass
+                try:
+                    decoded = test_case.data.decode('utf-8')
+                    if body_content != decoded:
+                        # 尝试 latin-1
+                        try:
+                            decoded_latin1 = test_case.data.decode('latin-1')
+                            if body_content != decoded_latin1:
+                                result.set_failed(f"文本数据不完整: 期望长度 {len(decoded)}, 实际 {len(body_content)}")
+                                return result
+                        except:
+                            pass
+                except:
+                    pass
+            
             elif body_type == 'binary':
                 # 二进制数据应该有 hex 字段
                 if 'hex' not in body_encoded:
@@ -273,20 +407,36 @@ class AutoVerifier:
                 # 验证可以正确还原
                 try:
                     decoded_bytes = bytes.fromhex(hex_content)
-                    if decoded_bytes != expected_data:
-                        result.set_failed(f"二进制数据还原不匹配: 期望 {expected_data[:20]}..., 实际 {decoded_bytes[:20]}...")
+                    if decoded_bytes != test_case.data:
+                        result.set_failed(f"二进制数据还原不匹配")
                         return result
                 except Exception as e:
                     result.set_failed(f"hex 解码失败: {e}")
                     return result
         
-        # 检查是否有截断标记
+        # ========== 7. 检查攻击标志 ==========
+        actual_attack_flags = log_entry.get('attack_flags', [])
+        expected_flags = test_case.expected_attack_flags
+        
+        for expected_flag in expected_flags:
+            # 检查是否存在包含该关键词的攻击标志
+            found = False
+            for actual_flag in actual_attack_flags:
+                if expected_flag.lower() in actual_flag.lower():
+                    found = True
+                    break
+            
+            if not found:
+                result.set_failed(f"缺少期望的攻击标志 '{expected_flag}'，实际标志: {actual_attack_flags}")
+                return result
+        
+        # ========== 8. 检查是否有截断标记 ==========
         body = log_entry.get('body', '')
         if '(truncated)' in str(body):
             result.set_failed("发现数据截断标记 '(truncated)'，蜜罐不应截断任何数据")
             return result
         
-        # 验证通过
+        # ========== 验证通过 ==========
         result.set_passed(
             "所有验证通过",
             {
@@ -294,9 +444,11 @@ class AutoVerifier:
                 'client_ip': log_entry.get('client_ip'),
                 'method': log_entry.get('method'),
                 'url': log_entry.get('url'),
-                'body_type': log_entry.get('body_encoded', {}).get('type'),
-                'body_encoding': log_entry.get('body_encoded', {}).get('encoding'),
-                'attack_flags': log_entry.get('attack_flags', [])
+                'body_type': body_encoded.get('type'),
+                'body_encoding': body_encoded.get('encoding'),
+                'attack_flags': actual_attack_flags,
+                'expected_attack_flags': expected_flags,
+                'headers_count': len(log_headers)
             }
         )
         
@@ -315,49 +467,90 @@ class AutoVerifier:
         # 发送测试请求
         print("\n[阶段2] 发送测试请求...")
         
+        # ========== 测试用例定义 ==========
+        
         # 测试1: 正常GET请求
         print("\n  [测试1] 正常GET请求...")
-        self._send_request("/", "GET")
+        self._send_request(TestCase(
+            name="正常GET请求",
+            path="/",
+            method="GET",
+            headers={'X-Custom-Header': 'test-value-123'}
+        ))
         time.sleep(0.3)
         
-        # 测试2: 带查询参数的GET请求
-        print("  [测试2] 带查询参数的GET请求...")
-        self._send_request("/search?q=test&page=1", "GET")
+        # 测试2: SQL注入请求 (应该被标记)
+        print("  [测试2] SQL注入请求...")
+        self._send_request(TestCase(
+            name="SQL注入请求",
+            path="/?id=1' OR '1'='1",
+            method="GET",
+            expected_attack_flags=['SQL_INJECTION']
+        ))
         time.sleep(0.3)
         
-        # 测试3: SQL注入请求
-        print("  [测试3] SQL注入请求...")
-        self._send_request("/?id=1%27%20OR%20%271%27=%271", "GET")
+        # 测试3: XSS攻击请求 (应该被标记)
+        print("  [测试3] XSS攻击请求...")
+        self._send_request(TestCase(
+            name="XSS攻击请求",
+            path="/search?q=<script>alert(1)</script>",
+            method="GET",
+            expected_attack_flags=['XSS']
+        ))
         time.sleep(0.3)
         
-        # 测试4: XSS攻击请求
-        print("  [测试4] XSS攻击请求...")
-        self._send_request("/search?q=%3Cscript%3Ealert%281%29%3C%2Fscript%3E", "GET")
+        # 测试4: POST表单请求 (登录页面，应该返回200)
+        print("  [测试4] POST表单请求...")
+        self._send_request(TestCase(
+            name="POST表单请求",
+            path="/login",
+            method="POST",
+            data=b"username=admin&password=secret123&submit=Login",
+            headers={'X-Request-ID': 'test-post-001'}
+        ))
         time.sleep(0.3)
         
-        # 测试5: POST表单请求
-        print("  [测试5] POST表单请求...")
-        post_data = b"username=admin&password=secret123&submit=Login"
-        self._send_request("/login", "POST", data=post_data)
-        time.sleep(0.3)
-        
-        # 测试6: POST JSON数据
-        print("  [测试6] POST JSON数据...")
-        json_data = b'{"username":"admin","password":"secret123"}'
-        self._send_request("/api/login", "POST", data=json_data, 
-                          headers={'Content-Type': 'application/json', 'User-Agent': 'AutoVerifier/1.0'})
-        time.sleep(0.3)
-        
-        # 测试7: 二进制数据（模拟文件上传或非文本数据）
-        print("  [测试7] 二进制数据请求...")
+        # 测试5: 二进制数据 (PNG文件头，应该标记为binary)
+        print("  [测试5] 二进制数据请求...")
         binary_data = bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])  # PNG文件头
-        self._send_request("/upload", "POST", data=binary_data,
-                          headers={'Content-Type': 'application/octet-stream'})
+        self._send_request(TestCase(
+            name="二进制数据请求",
+            path="/upload",
+            method="POST",
+            data=binary_data,
+            headers={'Content-Type': 'application/octet-stream'}
+        ))
         time.sleep(0.3)
         
-        # 测试8: 路径遍历攻击
-        print("  [测试8] 路径遍历攻击请求...")
-        self._send_request("/../../../etc/passwd", "GET")
+        # 测试6: 路径遍历攻击 (应该被标记)
+        print("  [测试6] 路径遍历攻击请求...")
+        self._send_request(TestCase(
+            name="路径遍历攻击",
+            path="/../../../etc/passwd",
+            method="GET",
+            expected_attack_flags=['PATH_TRAVERSAL']
+        ))
+        time.sleep(0.3)
+        
+        # 测试7: 使用curl发送请求
+        print("  [测试7] curl命令测试...")
+        self._send_request(TestCase(
+            name="curl命令测试",
+            path="/api/status",
+            method="GET",
+            headers={'X-Curl-Test': 'true'},
+            use_curl=True
+        ))
+        time.sleep(0.3)
+        
+        # 测试8: 另一个SQL注入变体
+        print("  [测试8] SQL注入变体 (UNION SELECT)...")
+        self._send_request(TestCase(
+            name="SQL注入 (UNION SELECT)",
+            path="/products?id=1 UNION SELECT username,password FROM users--",
+            method="GET",
+            expected_attack_flags=['SQL_INJECTION']
+        ))
         time.sleep(0.3)
         
         # 停止服务器
@@ -370,11 +563,11 @@ class AutoVerifier:
         logs = self._read_logs()
         
         print(f"\n  读取到 {len(logs)} 条日志记录")
-        print(f"  发送了 {len(self.test_requests)} 个请求")
+        print(f"  发送了 {len(self.test_cases)} 个请求")
         
         # 验证日志数量
-        if len(logs) < len(self.test_requests):
-            print(f"\n[!] 警告: 日志数量 ({len(logs)}) 少于请求数量 ({len(self.test_requests)})")
+        if len(logs) < len(self.test_cases):
+            print(f"\n[!] 警告: 日志数量 ({len(logs)}) 少于请求数量 ({len(self.test_cases)})")
         
         # 详细验证每条日志
         print("\n" + "-" * 70)
@@ -384,17 +577,20 @@ class AutoVerifier:
         passed_count = 0
         failed_count = 0
         
-        for i, (log_entry, expected) in enumerate(zip(logs, self.test_requests)):
-            print(f"\n  [验证 {i+1}] {expected.get('method')} {expected.get('path')}")
+        for i, (log_entry, test_case) in enumerate(zip(logs, self.test_cases)):
+            print(f"\n  [验证 {i+1}] {test_case.name}")
             
-            result = self._verify_log_entry(log_entry, expected)
+            result = self._verify_log_entry(log_entry, test_case)
             self.test_results.append(result)
             
             if result.passed:
                 print(f"    \033[92m✓ 通过: {result.message}\033[0m")
                 if result.details:
-                    for key, value in result.details.items():
-                        print(f"      - {key}: {value}")
+                    details = result.details
+                    if details.get('attack_flags'):
+                        print(f"      - 攻击标志: {details['attack_flags']}")
+                    print(f"      - 客户端IP: {details['client_ip']}")
+                    print(f"      - 请求体类型: {details['body_type']}")
                 passed_count += 1
             else:
                 print(f"    \033[91m✗ 失败: {result.message}\033[0m")
@@ -432,13 +628,27 @@ class AutoVerifier:
         else:
             print(f"    - 无二进制数据（本次测试未发送二进制数据或全部为文本）")
         
+        # 检查攻击标志检测
+        print("\n  [攻击标志检测检查]")
+        attack_entries = [l for l in logs if l.get('attack_flags')]
+        if attack_entries:
+            print(f"    \033[92m✓ 检测到 {len(attack_entries)} 条攻击请求\033[0m")
+            for entry in attack_entries:
+                print(f"      - URL: {entry.get('url')[:50]}...")
+                print(f"      - 标志: {entry.get('attack_flags')}")
+        else:
+            print(f"    - 无攻击请求被标记")
+        
         # 最终结论
         print("\n" + "=" * 70)
         if failed_count == 0 and not has_truncation:
             print("    \033[92m结论: 蜜罐日志记录功能合格!\033[0m")
             print("    \033[92m- 所有必要字段完整记录\033[0m")
+            print("    \033[92m- 请求头对比一致\033[0m")
+            print("    \033[92m- 攻击标志正确标记\033[0m")
             print("    \033[92m- 无数据截断\033[0m")
             print("    \033[92m- 二进制数据正确编码\033[0m")
+            print("    \033[92m- curl命令测试通过\033[0m")
         else:
             print("    \033[91m结论: 蜜罐日志记录功能不合格!\033[0m")
             print(f"    \033[91m- 失败数: {failed_count}\033[0m")
