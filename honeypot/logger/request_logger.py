@@ -65,12 +65,32 @@ class RequestLogger:
         if 'timestamp' not in request_data:
             request_data['timestamp'] = datetime.now().isoformat()
         
-        # 处理可能的敏感信息（可选保留，因为这是蜜罐，需要真实记录）
-        
-        # 限制body大小，防止日志过大
+        # 处理body数据 - 不截断，完整记录攻击内容
+        # 对于非文本数据或包含不可打印字符的数据，用十六进制表示
         body = request_data.get('body', '')
-        if isinstance(body, str) and len(body) > 10000:
-            request_data['body'] = body[:10000] + '... (truncated)'
+        if isinstance(body, bytes):
+            # 原始字节数据 - 转为十六进制字符串存储
+            hex_str = body.hex()
+            request_data['body'] = hex_str
+            request_data['body_encoding'] = 'hex'
+        elif isinstance(body, str):
+            # 检查是否包含不可打印字符或非ASCII字符
+            if not self._is_printable_ascii(body):
+                # 包含非标准字符，转为十六进制
+                try:
+                    body_bytes = body.encode('utf-8')
+                    hex_str = body_bytes.hex()
+                    request_data['body'] = hex_str
+                    request_data['body_encoding'] = 'hex'
+                except Exception:
+                    # 无法编码，保留原始字符串
+                    request_data['body_encoding'] = 'utf-8'
+            else:
+                request_data['body_encoding'] = 'utf-8'
+        else:
+            # 其他类型，转换为字符串
+            request_data['body'] = str(body)
+            request_data['body_encoding'] = 'str'
         
         # 检查是否有潜在的攻击特征
         attack_flags = self._detect_attack_signatures(request_data)
@@ -78,6 +98,23 @@ class RequestLogger:
             request_data['attack_flags'] = attack_flags
         
         return request_data
+    
+    def _is_printable_ascii(self, s: str) -> bool:
+        """
+        检查字符串是否只包含可打印ASCII字符
+        
+        Args:
+            s: 待检查的字符串
+        
+        Returns:
+            bool: 是否只包含可打印ASCII字符
+        """
+        try:
+            # 如果能直接判断为纯文本，则不需要转换
+            s.encode('ascii')
+            return True
+        except UnicodeEncodeError:
+            return False
     
     def _detect_attack_signatures(self, request_data: Dict[str, Any]) -> list:
         """
