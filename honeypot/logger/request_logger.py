@@ -2,11 +2,59 @@
 请求日志记录器
 记录所有HTTP请求的详细信息
 """
+import base64
 import json
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Any
+from typing import Dict, Any, Union
+
+
+def encode_body_safely(body: Union[str, bytes]) -> Dict[str, Any]:
+    """
+    安全地编码请求体，处理二进制数据
+    
+    Args:
+        body: 可以是字符串或字节
+    
+    Returns:
+        Dict: 包含编码后的数据和类型信息
+    """
+    if isinstance(body, bytes):
+        try:
+            decoded = body.decode('utf-8')
+            return {
+                'type': 'text',
+                'encoding': 'utf-8',
+                'content': decoded
+            }
+        except UnicodeDecodeError:
+            try:
+                decoded = body.decode('latin-1')
+                return {
+                    'type': 'text',
+                    'encoding': 'latin-1',
+                    'content': decoded
+                }
+            except:
+                return {
+                    'type': 'binary',
+                    'encoding': 'base64',
+                    'content': base64.b64encode(body).decode('ascii'),
+                    'hex': body.hex()
+                }
+    elif isinstance(body, str):
+        return {
+            'type': 'text',
+            'encoding': 'utf-8',
+            'content': body
+        }
+    else:
+        return {
+            'type': 'unknown',
+            'encoding': 'none',
+            'content': str(body)
+        }
 
 
 class RequestLogger:
@@ -54,6 +102,7 @@ class RequestLogger:
     def _format_request_data(self, request_data: Dict[str, Any]) -> Dict[str, Any]:
         """
         格式化请求数据
+        注意：蜜罐需要完整记录攻击内容，不进行任何截断
         
         Args:
             request_data: 原始请求数据
@@ -65,12 +114,25 @@ class RequestLogger:
         if 'timestamp' not in request_data:
             request_data['timestamp'] = datetime.now().isoformat()
         
-        # 处理可能的敏感信息（可选保留，因为这是蜜罐，需要真实记录）
-        
-        # 限制body大小，防止日志过大
-        body = request_data.get('body', '')
-        if isinstance(body, str) and len(body) > 10000:
-            request_data['body'] = body[:10000] + '... (truncated)'
+        # 处理 body - 安全编码，不截断
+        body = request_data.get('body')
+        if body is not None and body != '':
+            request_data['body_encoded'] = encode_body_safely(body)
+            # 保留原始 body 的字符串表示用于攻击检测
+            if isinstance(body, bytes):
+                try:
+                    request_data['body'] = body.decode('utf-8', errors='backslashreplace')
+                except:
+                    request_data['body'] = f'<binary data, {len(body)} bytes>'
+            else:
+                request_data['body'] = body
+        else:
+            request_data['body'] = ''
+            request_data['body_encoded'] = {
+                'type': 'empty',
+                'encoding': 'none',
+                'content': ''
+            }
         
         # 检查是否有潜在的攻击特征
         attack_flags = self._detect_attack_signatures(request_data)

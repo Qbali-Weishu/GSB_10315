@@ -62,18 +62,20 @@ class HoneypotRequestHandler(BaseHTTPRequestHandler):
     def _get_request_body(self):
         """
         获取请求体数据
+        返回原始字节，不进行解码，保留原始攻击内容
         """
         try:
             content_length = int(self.headers.get('Content-Length', 0))
             if content_length > 0:
-                return self.rfile.read(content_length).decode('utf-8', errors='replace')
+                return self.rfile.read(content_length)
         except Exception:
             pass
-        return ""
+        return b""
     
-    def _log_request(self, request_body=""):
+    def _log_request(self, request_body=b""):
         """
         记录请求到日志
+        request_body 是字节类型，保持原始数据不丢失
         """
         if self._logger:
             try:
